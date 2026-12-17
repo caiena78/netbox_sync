@@ -117,6 +117,8 @@ PLATFORM_SLUG_MAP: Dict[str, str] = {
     "nxos": "nxos", "nx-os": "nxos", "nx_os": "nxos",
     "cisco-nxos": "nxos", "cisco_nxos": "nxos",
     "ios": "ios", "cisco-ios": "ios", "cisco_ios": "ios",
+    "ftd": "ftd", "cisco-ftd": "ftd", "cisco_ftd": "ftd",
+    "firepower": "ftd", "cisco-firepower": "ftd",
 }
 
 # Interface name prefixes that must never have a physical cable
@@ -125,7 +127,7 @@ _LOGICAL_PREFIXES: tuple = (
     "Port-channel", "port-channel",
     "Tunnel", "tunnel", "Null", "null",
     "BDI", "bdi", "nve", "Nve",
-    "AppGigabit", "Mgmt", "mgmt",
+    "AppGigabit",
 )
 
 log = logging.getLogger("netbox_cables")
@@ -1255,15 +1257,37 @@ def process_device_cables(
         timeout=args.timeout,
         verify_ssl=False,
     )
+    # FTD has no CDP, so it is LLDP-only.  Everywhere else LLDP only fills in
+    # local interfaces CDP did not report (CDP wins on overlap).
     try:
-        neighbors = cisco.get_cdp_neighbors()
+        neighbors = [] if os_type == "ftd" else cisco.get_cdp_neighbors()
     except CiscoDeviceClientError as exc:
         summary["errors"].append(f"CDP discovery failed: {exc}")
         cisco._cli_disconnect()
         return summary
+    try:
+        lldp_all = cisco.get_lldp_neighbors()
+    except CiscoDeviceClientError as exc:   # LLDP is best-effort on CDP platforms
+        log.warning("%-30s  LLDP discovery failed: %s", device_name, exc)
+        lldp_all = []
+        if os_type == "ftd":
+            summary["errors"].append(f"LLDP discovery failed: {exc}")
+            cisco._cli_disconnect()
+            return summary
+
+    cdp_ifaces = {n.get("local_interface") for n in neighbors}
+    lldp_by_iface: Dict[str, List[dict]] = {}
+    for n in lldp_all:
+        if n["local_interface"] not in cdp_ifaces:
+            lldp_by_iface.setdefault(n["local_interface"], []).append({
+                "neighbor_name":    n["neighbor_device"],
+                "remote_interface": n["neighbor_interface"],
+            })
+            if len(lldp_by_iface[n["local_interface"]]) == 1:
+                neighbors.append({**n, "_src": "lldp"})
 
     summary["neighbors_seen"] = len(neighbors)
-    log.info("%-30s  CDP: %d neighbor(s) discovered", device_name, len(neighbors))
+    log.info("%-30s  CDP+LLDP: %d neighbor(s) discovered", device_name, len(neighbors))
 
     # Track local interface IDs already processed this run to avoid
     # creating duplicate cables from bi-directional CDP entries.
@@ -1302,9 +1326,15 @@ def process_device_cables(
             "%-30s  checking CDP detail for %s",
             device_name, local_iface_name,
         )
-        cdp_detail_nbrs = _get_cdp_iface_neighbors(
-            cisco, local_iface_name, device_name, os_type
-        )
+        if nbr.get("_src") == "lldp":
+            # Whole LLDP table already read; every entry on this port is in the group.
+            cdp_detail_nbrs = _dedup_cdp_neighbors(
+                lldp_by_iface[nbr["local_interface"]], device_name
+            )
+        else:
+            cdp_detail_nbrs = _get_cdp_iface_neighbors(
+                cisco, local_iface_name, device_name, os_type
+            )
 
         if _is_ambiguous_cdp_result(cdp_detail_nbrs):
             # Build a readable description of why it's ambiguous
@@ -1591,13 +1621,15 @@ def process_device_cables(
         )
 
         # ── Classify transceiver → cable type ────────────────────────────
-        try:
-            transceiver_raw = cisco.get_interface_transceiver_raw(local_iface_name)
-        except Exception:
-            transceiver_raw = ""
-
-        optic_class = _classify_optic(transceiver_raw)
-        cable_type  = _cable_type_for_optic(optic_class)
+        if os_type == "ftd":   # no transceiver CLI; omit type
+            optic_class, cable_type = None, None
+        else:
+            try:
+                transceiver_raw = cisco.get_interface_transceiver_raw(local_iface_name)
+            except Exception:
+                transceiver_raw = ""
+            optic_class = _classify_optic(transceiver_raw)
+            cable_type  = _cable_type_for_optic(optic_class)
 
         if args.dry_run:
             log.info(

@@ -61,6 +61,7 @@ _NETMIKO_DEVICE_TYPES: Dict[str, str] = {
     "ios":   "cisco_ios",
     "iosxe": "cisco_xe",
     "nxos":  "cisco_nxos",
+    "ftd":   "cisco_ftd",   # CLI only (no NETCONF/RESTCONF device params)
 }
 
 _NCCLIENT_DEVICE_PARAMS: Dict[str, Dict[str, str]] = {
@@ -4235,6 +4236,53 @@ class CiscoDeviceClient:
                 )
                 current["neighbor_interface"] = self._expand_iface(m.group(2))
         _flush(current)
+        return neighbors
+
+    # ----------------------------------------------------------------------- #
+    # LLDP neighbor discovery                                                  #
+    # ----------------------------------------------------------------------- #
+
+    # An interface-looking token ("Gi1/0/1", "Ethernet1/2"); rejects MACs/free text.
+    _IFACE_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z-]*\s?\d+(?:/\d+)*(?:\.\d+)?$")
+
+    def get_lldp_neighbors(self) -> List[dict]:
+        """
+        Return LLDP neighbors from ``show lldp neighbors detail`` (same record
+        shape as :meth:`get_cdp_neighbors`).  Neighbors without a system name
+        or a usable interface-style port are dropped.  Returns ``[]`` when the
+        command errors (e.g. LLDP unsupported/disabled).
+        """
+        raw, _, _ = self._cli_run_command("show lldp neighbors detail", parse=False)
+        if re.search(r"%\s*(?:invalid|error)|invalid (?:input|command)", raw, re.I):
+            return []
+        neighbors: List[dict] = []
+        # One block per "Local Intf/Interface/Port id" line.
+        for block in re.split(
+            r"(?im)^(?=\s*Local\s+(?:Intf|Interface|Port\s+id)\s*:)", raw
+        ):
+            def f(pat: str) -> Optional[str]:
+                m = re.search(pat, block, re.I | re.M)
+                return m.group(1).strip() if m else None
+
+            local = f(r"^\s*Local\s+(?:Intf|Interface|Port\s+id)\s*:\s*(\S+)")
+            name  = f(r"^\s*System\s+Name\s*:\s*(\S+)")
+            if not (local and name):
+                continue
+            remote = next(
+                (c for c in (f(r"^\s*Port\s+id\s*:\s*(.+)$"),
+                             f(r"^\s*Port\s+Description\s*:\s*(.+)$"))
+                 if c and self._IFACE_TOKEN_RE.match(c)),
+                None,
+            )
+            if not remote:
+                continue
+            ip = f(r"Management\s+Address(?:es)?\s*:?[\s\S]{0,40}?(\d{1,3}(?:\.\d{1,3}){3})")
+            neighbors.append({
+                "local_interface":    self._expand_iface(local),
+                "neighbor_device":    name,
+                "neighbor_interface": self._expand_iface(remote),
+                "neighbor_ip":        ip,
+            })
         return neighbors
 
     # ----------------------------------------------------------------------- #
