@@ -2613,6 +2613,7 @@ class NetBoxClient:
                 {
                     "cable_id":  int,        # NetBox dcim.cables PK
                     "peer_ids":  list[int],  # interface IDs on the far end
+                    "to_circuit": bool,      # far end is a circuit termination
                 }
 
         Raises
@@ -2649,7 +2650,11 @@ class NetBoxClient:
             if isinstance(p, dict) and p.get("id") is not None
         ]
 
-        return {"cable_id": cable_id, "peer_ids": peer_ids}
+        return {
+            "cable_id": cable_id,
+            "peer_ids": peer_ids,
+            "to_circuit": rec_dict.get("link_peers_type") == "circuits.circuittermination",
+        }
 
     def delete_cable(self, cable_id: int) -> None:
         """

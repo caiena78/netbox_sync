@@ -1401,7 +1401,13 @@ def process_device_cables(
                     cable_info = nb.get_interface_cable_info(local_id)
                     cable_id   = cable_info["cable_id"]
 
-                    if args.dry_run:
+                    if cable_info["to_circuit"]:
+                        log.info(
+                            "%-30s  AMBIGUOUS FORCE: cable id=%s on %s goes to a "
+                            "circuit — not deleting",
+                            device_name, cable_id, local_iface_name,
+                        )
+                    elif args.dry_run:
                         log.info(
                             "DRY-RUN  %-30s  AMBIGUOUS FORCE would delete cable "
                             "id=%s on %s (%s) — no replacement cable created",
@@ -1537,6 +1543,20 @@ def process_device_cables(
                         f"Force cable-info {neighbor_iface_name!r}: {exc}"
                     )
                     continue
+
+            # Never touch a cable that terminates on a circuit.
+            circuit_cable = next(
+                (i for i in (local_cable_info, remote_cable_info)
+                 if i and i["to_circuit"]), None,
+            )
+            if circuit_cable:
+                log.info(
+                    "%-30s  SKIP (cable id=%s connected to a circuit)  local=%s",
+                    device_name, circuit_cable["cable_id"], local_iface_name,
+                )
+                summary["skipped_existing_cable"] += 1
+                seen_local_iface_ids.add(local_id)
+                continue
 
             # A cable is correct when local's peer IS the intended remote
             # interface (or equivalently, remote's peer IS local).
