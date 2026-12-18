@@ -10,6 +10,9 @@ SAFETY GUARANTEES
 - Skips any interface that already has a cable on either side.
 - Skips SVIs, LAGs, Loopbacks, Tunnels, and other logical interfaces.
 - Skips neighbors whose device cannot be resolved in NetBox.
+- Never deletes a cable connected to a circuit.
+- With --force, deletes the cable on any admin-down (shut / err-disabled)
+  port (``show interfaces status``); --dry-run only logs it.
 
 Ambiguous-neighbor detection
 -----------------------------
@@ -1218,6 +1221,7 @@ def process_device_cables(
         "skipped_logical_iface":           0,
         "skipped_ambiguous_neighbor":      0,
         "deleted_ambiguous_existing_cable": 0,
+        "deleted_admin_down_cable":        0,
         "errors":                          [],
     }
 
@@ -1679,6 +1683,44 @@ def process_device_cables(
             summary["errors"].append(
                 f"Cable {local_iface_name!r} ↔ {neighbor_iface_name!r}@{resolved_name!r} failed"
             )
+
+    # ── Admin-down ports: remove their cables (--force only) ─────────────
+    # Shut ports have no CDP/LLDP neighbors, so the loop above never sees them.
+    if args.force and os_type != "ftd":
+        try:
+            states = cisco.get_interface_state_inventory()
+        except Exception as exc:
+            log.warning("%-30s  interface state read failed: %s", device_name, exc)
+            summary["errors"].append(f"Admin-down check failed: {exc}")
+            states = []
+        for st in states:
+            name = st["name"]
+            if st["enabled"] or _is_logical_interface(name):
+                continue
+            try:
+                recs = list(nb.nb.dcim.interfaces.filter(device_id=device_id, name=name))
+                if not recs:
+                    continue
+                iface_id = nb._to_dict(recs[0])["id"]
+                info = nb.get_interface_cable_info(iface_id)
+                if not info:
+                    continue
+                if info["to_circuit"]:
+                    log.info("%-30s  admin-down %s: cable id=%s goes to a circuit "
+                             "— not deleting", device_name, name, info["cable_id"])
+                    continue
+                if args.dry_run:
+                    log.info("DRY-RUN  %-30s  would delete cable id=%s on admin-down %s",
+                             device_name, info["cable_id"], name)
+                else:
+                    nb.delete_cable(info["cable_id"])
+                    log.warning("%-30s  deleted cable id=%s on admin-down %s",
+                                device_name, info["cable_id"], name)
+                summary["deleted_admin_down_cable"] += 1
+            except Exception as exc:
+                log.warning("%-30s  admin-down cable cleanup on %s failed: %s",
+                            device_name, name, exc)
+                summary["errors"].append(f"Admin-down delete {name!r}: {exc}")
 
     cisco._cli_disconnect()
     summary["status"] = "success"
